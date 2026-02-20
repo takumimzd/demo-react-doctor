@@ -154,6 +154,120 @@ jobs:
               });
             }
 
+      - name: AI Code Review with Claude
+        # 問題が 1 件以上ある場合のみ実行。ANTHROPIC_API_KEY 未設定時はスクリプト内でスキップ
+        if: steps.parse.outputs.errors != '0' || steps.parse.outputs.warnings != '0'
+        uses: actions/github-script@v7
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ERRORS:   ${{ steps.parse.outputs.errors }}
+          WARNINGS: ${{ steps.parse.outputs.warnings }}
+        with:
+          script: |
+            // ANTHROPIC_API_KEY が未設定の場合はスキップ
+            if (!process.env.ANTHROPIC_API_KEY) {
+              console.log('ANTHROPIC_API_KEY is not set — skipping AI review');
+              return;
+            }
+
+            const fs = require('fs');
+            const output = fs.readFileSync('react-doctor-output.txt', 'utf8');
+            const errors   = parseInt(process.env.ERRORS   || '0');
+            const warnings = parseInt(process.env.WARNINGS || '0');
+
+            // ── Claude API 呼び出し ──────────────────────────────
+            const prompt = [
+              'あなたは React の専門家コードレビュアーです。',
+              '以下は react-doctor による静的解析結果です（main ブランチとの差分ファイルのみ対象）。',
+              '',
+              '```',
+              output.slice(0, 8000), // トークン節約のため先頭 8000 文字に制限
+              '```',
+              '',
+              '上記を踏まえ、プルリクエストへのレビューコメントを **日本語** で作成してください。',
+              '以下の形式に従ってください：',
+              '',
+              '### 📋 総評',
+              '（2〜3 文で全体の品質と改善の方向性を述べる）',
+              '',
+              '### 🔴 要対応（エラー）',
+              '（エラーのみ。各項目を箇条書きで、ファイル名・行番号・問題点・修正方針を簡潔に）',
+              '',
+              '### 🟡 推奨改善（警告）',
+              '（警告のみ。重要度の高いものを上位 5 件まで。それ以上は省略可）',
+              '',
+              'エラーも警告もない場合は「問題なし ✅」とだけ記載してください。',
+              '出力はマークダウン形式のみ。前置きや後書きは不要です。',
+            ].join('\n');
+
+            let aiReview = '';
+            try {
+              const res = await fetch('https://api.anthropic.com/v1/messages', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-api-key': process.env.ANTHROPIC_API_KEY,
+                  'anthropic-version': '2023-06-01',
+                },
+                body: JSON.stringify({
+                  model: 'claude-haiku-4-5-20251001',
+                  max_tokens: 1024,
+                  messages: [{ role: 'user', content: prompt }],
+                }),
+              });
+
+              if (!res.ok) {
+                const err = await res.text();
+                console.log(`Claude API error ${res.status}: ${err}`);
+                return;
+              }
+
+              const data = await res.json();
+              aiReview = data.content?.[0]?.text ?? '';
+            } catch (e) {
+              console.log(`Claude API fetch failed: ${e.message}`);
+              return;
+            }
+
+            if (!aiReview) return;
+
+            // ── PR コメントに投稿（既存があれば更新） ─────────────
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const marker = '<!-- ai-review-claude -->';
+            const body = [
+              marker,
+              '## 🤖 AI Code Review — powered by Claude',
+              '',
+              `> react-doctor が検出した **${errors} エラー / ${warnings} 警告** を解析しました`,
+              '',
+              aiReview,
+            ].join('\n');
+
+            const existing = comments.find(c =>
+              c.user.login === 'github-actions[bot]' && c.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner:      context.repo.owner,
+                repo:       context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner:        context.repo.owner,
+                repo:         context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
       - name: Annotate errors
         if: steps.parse.outputs.errors != '0'
         run: |

@@ -1,0 +1,160 @@
+name: React Doctor
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+
+jobs:
+  react-doctor:
+    name: React Doctor Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # diff 取得のために main ブランチの履歴も必要
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: latest
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run React Doctor (diff against main)
+        id: react_doctor
+        # main との差分ファイルのみをスキャンする
+        # react-doctor はエラー検出時に非ゼロ終了するため continue-on-error で受け止める
+        continue-on-error: true
+        run: |
+          pnpm exec react-doctor . \
+            --yes \
+            --offline \
+            --verbose \
+            --diff origin/main \
+            2>&1 | tee react-doctor-output.txt
+
+          # 終了コードを保存
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Parse results
+        id: parse
+        run: |
+          OUTPUT=$(cat react-doctor-output.txt)
+
+          # エラー件数・警告件数・ファイル数を抽出
+          ERRORS=$(echo "$OUTPUT" | grep -oP '✗ \K\d+(?= errors?)' | head -1 || echo "0")
+          WARNINGS=$(echo "$OUTPUT" | grep -oP '⚠ \K\d+(?= warnings?)' | head -1 || echo "0")
+          FILES=$(echo "$OUTPUT" | grep -oP '\d+(?= files?)' | tail -1 || echo "0")
+          ELAPSED=$(echo "$OUTPUT" | grep -oP '\d+ms' | head -1 || echo "")
+
+          echo "errors=${ERRORS}"   >> "$GITHUB_OUTPUT"
+          echo "warnings=${WARNINGS}" >> "$GITHUB_OUTPUT"
+          echo "files=${FILES}"     >> "$GITHUB_OUTPUT"
+          echo "elapsed=${ELAPSED}" >> "$GITHUB_OUTPUT"
+
+      - name: Post PR comment
+        uses: actions/github-script@v7
+        env:
+          REACT_DOCTOR_OUTPUT: ${{ steps.react_doctor.outcome }}
+          ERRORS: ${{ steps.parse.outputs.errors }}
+          WARNINGS: ${{ steps.parse.outputs.warnings }}
+          FILES: ${{ steps.parse.outputs.files }}
+          ELAPSED: ${{ steps.parse.outputs.elapsed }}
+        with:
+          script: |
+            const fs = require('fs');
+            const output = fs.readFileSync('react-doctor-output.txt', 'utf8');
+
+            const errors   = parseInt(process.env.ERRORS   || '0');
+            const warnings = parseInt(process.env.WARNINGS || '0');
+            const files    = parseInt(process.env.FILES    || '0');
+            const elapsed  = process.env.ELAPSED || '';
+
+            // ステータスアイコンと見出し
+            const hasErrors = errors > 0;
+            const icon    = hasErrors ? '🔴' : warnings > 0 ? '🟡' : '🟢';
+            const status  = hasErrors ? 'Failed' : warnings > 0 ? 'Passed with warnings' : 'Passed';
+
+            // サマリー行
+            const summary = [
+              `| | |`,
+              `|---|---|`,
+              `| **Errors** | ${errors === 0 ? '✅ 0' : `❌ ${errors}`} |`,
+              `| **Warnings** | ${warnings === 0 ? '✅ 0' : `⚠️ ${warnings}`} |`,
+              `| **Files scanned** | ${files} |`,
+              elapsed ? `| **Elapsed** | ${elapsed} |` : '',
+            ].filter(Boolean).join('\n');
+
+            // 詳細出力（コードブロック、長すぎる場合は末尾を切り捨て）
+            const maxLen = 6000;
+            const trimmed = output.length > maxLen
+              ? output.slice(0, maxLen) + '\n…(output truncated)'
+              : output;
+
+            const body = [
+              `## ${icon} React Doctor — ${status}`,
+              '',
+              `> Scanned diff against \`main\` branch`,
+              '',
+              summary,
+              '',
+              '<details>',
+              '<summary>Full output</summary>',
+              '',
+              '```',
+              trimmed,
+              '```',
+              '',
+              '</details>',
+            ].join('\n');
+
+            // 既存の React Doctor コメントがあれば更新、なければ新規作成
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(c =>
+              c.user.login === 'github-actions[bot]' &&
+              c.body.includes('React Doctor')
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner:      context.repo.owner,
+                repo:       context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner:       context.repo.owner,
+                repo:        context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Annotate errors
+        if: steps.parse.outputs.errors != '0'
+        run: |
+          echo "::warning::React Doctor found ${{ steps.parse.outputs.errors }} error(s). See PR comment for details."
